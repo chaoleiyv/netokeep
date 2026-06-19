@@ -26,9 +26,17 @@ func StartTrafficServer(ctx context.Context, _ context.CancelFunc, manager *sess
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		sid, ipAddr, forwardTraffic, ok := transport.IsWsRequest(w, r)
+		sid, ipAddr, forwardTraffic, resume, ok := transport.IsWsRequest(w, r)
 		if !ok {
 			log.Printf("[traffic] Invalid request from: %s", ipAddr)
+			return
+		}
+		// A resume must bind to an existing session. If the server has already
+		// torn the session down, refuse instead of creating a fresh (desynced)
+		// session — otherwise the two sides' seq/ack state can never realign.
+		if resume && !manager.HasSession(sid) {
+			log.Printf("[traffic] Resume for unknown session [%s] from %s, refusing.", sid, ipAddr)
+			http.Error(w, "409 Session Expired", http.StatusConflict)
 			return
 		}
 		wsConn, err := transport.Upgrade2Ws(w, r)
@@ -71,6 +79,10 @@ func StartTrafficServer(ctx context.Context, _ context.CancelFunc, manager *sess
 					switch pattern {
 					// The client will just actively send ssh request using channel
 					case protocol.SshPattern:
+						if portSsh == 0 {
+							log.Printf("[traffic] SSH request received but no local sshd is running; ignoring.")
+							return
+						}
 						remoteConn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", portSsh))
 						if err != nil {
 							log.Printf("[traffic] Failed to connect to local ssh server: %v", err)

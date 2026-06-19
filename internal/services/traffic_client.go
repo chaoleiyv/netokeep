@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -38,24 +40,45 @@ func StartTrafficClient(ctx context.Context, stop context.CancelFunc, manager *s
 		return fmt.Errorf("failed to create traffic dialer: %v", err)
 	}
 
-	// Process the remote address to ensure it has the correct WebSocket scheme
-	if strings.Contains(remoteAddr, "://") {
-		remoteAddr = "ws://" + strings.Split(remoteAddr, "://")[1]
+	// Process the remote address to ensure it has the correct WebSocket scheme.
+	// Preserve TLS: https/wss → wss (encrypted), http/ws/none → ws (plaintext).
+	// Many platforms only expose containers over TLS, so forcing plain ws would
+	// fail the handshake against an https endpoint.
+	if i := strings.Index(remoteAddr, "://"); i != -1 {
+		scheme := strings.ToLower(remoteAddr[:i])
+		rest := remoteAddr[i+len("://"):]
+		if scheme == "https" || scheme == "wss" {
+			remoteAddr = "wss://" + rest
+		} else {
+			remoteAddr = "ws://" + rest
+		}
+	} else {
+		remoteAddr = "ws://" + remoteAddr
 	}
+
+	// Bound the websocket handshake so a hung dial does not stall reconnects.
+	wsd := *websocket.DefaultDialer
+	wsd.HandshakeTimeout = 10 * time.Second
+
+	// resumed flips to true after the first successful connect, so every later
+	// dial is tagged as a reconnection (X-Resume) and binds to this session.
+	var resumed atomic.Bool
 
 	// Create ws connection
 	dailer := func() (*websocket.Conn, error) {
 		header := http.Header{}
 		header.Add("X-Session-ID", sid)
 		header.Add("X-Forward-Traffic", strconv.FormatBool(forwardTraffic))
+		header.Add("X-Resume", strconv.FormatBool(resumed.Load()))
 
-		wsConn, _, err := websocket.DefaultDialer.Dial(remoteAddr, header)
+		wsConn, _, err := wsd.Dial(remoteAddr, header)
 		return wsConn, err
 	}
 	wsConn, err := dailer()
 	if err != nil {
 		return fmt.Errorf("failed to connect to server: %v", err)
 	}
+	resumed.Store(true)
 
 	// Create a yamux client session to store the ws connection
 	arwstream := transport.NewARWStream(ctx, wsConn, dailer)

@@ -29,10 +29,15 @@ func createCoreCmd() *cobra.Command {
 			eg, egCtx := errgroup.WithContext(ctx)
 			logging.InitLogging("nks")
 
-			// Start sshd service
+			// Start sshd service. It is optional: the proxy/forward tunnel works
+			// without it, so a missing sshd binary (e.g. restricted containers
+			// without openssh-server) only disables the SSH-into-container path
+			// rather than preventing the server from starting.
 			portSsh, stopSshd, err := services.StartSshdService()
 			if err != nil {
-				log.Fatalf("[nks] Failed to start sshd service: %v", err)
+				log.Printf("[nks] sshd unavailable, continuing without the SSH tunnel: %v", err)
+				portSsh = 0
+				stopSshd = func() {}
 			}
 
 			// Create a session manager to handle all user sessions

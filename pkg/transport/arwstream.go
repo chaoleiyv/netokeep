@@ -20,6 +20,20 @@ import (
 // Seq (8 bytes) + Ack (8 bytes)
 const FrameHeaderSize = 16
 
+const (
+	// pingInterval is how often each side sends a websocket Ping control frame.
+	pingInterval = 10 * time.Second
+	// pongWait is the read deadline; it is pushed forward on every pong/read.
+	// A connection with no pong/data for this long is treated as dead.
+	pongWait = 25 * time.Second
+	// writeWait bounds how long a control-frame write may block.
+	writeWait = 10 * time.Second
+	// serverReconnectWait is how long the server keeps a session alive waiting
+	// for the client to reconnect. It must exceed the client's total reconnect
+	// budget so a resume always lands on the still-alive session.
+	serverReconnectWait = 150 * time.Second
+)
+
 type Dialer func() (*websocket.Conn, error)
 
 type sendSegment struct {
@@ -63,6 +77,8 @@ func NewARWStream(ctx context.Context, wsConn *websocket.Conn, dialer Dialer) *A
 	}
 	as.reconnected.L = &as.mu
 	as.dataReady.L = &as.mu
+	// Install liveness handlers before any goroutine reads from the connection.
+	as.setupConn(wsConn)
 	// Create goroutine to handle keep-alive and read operations
 	go as.keepAlive()
 	go as.wsReadLoop()
@@ -70,12 +86,46 @@ func NewARWStream(ctx context.Context, wsConn *websocket.Conn, dialer Dialer) *A
 	return as
 }
 
+// setupConn installs the liveness handlers on a websocket connection: a read
+// deadline that is pushed forward on every pong (and every successful read), so
+// a dead connection is detected within pongWait on BOTH peers symmetrically.
+// It must be called before any goroutine starts reading from conn.
+func (as *ARWStream) setupConn(conn *websocket.Conn) {
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+}
+
+// failConn is invoked by whichever goroutine first observes conn as dead. It
+// kicks off a single reconnection (the reconnecting guard dedups concurrent
+// callers) and blocks until the connection is replaced or the stream closes.
+func (as *ARWStream) failConn(conn *websocket.Conn) {
+	as.mu.Lock()
+	if !as.isClosed && as.Conn == conn {
+		as.mu.Unlock()
+		go as.reconnect(as.dialer)
+		as.mu.Lock()
+	}
+	for !as.isClosed && as.Conn == conn {
+		as.reconnected.Wait()
+	}
+	as.mu.Unlock()
+}
+
+// keepAlive periodically probes the connection with a websocket Ping control
+// frame. The peer's automatic Pong refreshes our read deadline (see setupConn),
+// which keeps an idle-but-healthy tunnel open and lets both sides notice a real
+// drop at nearly the same moment — avoiding the asymmetric detection that let
+// one side tear the session down while the other was still reconnecting.
 func (as *ARWStream) keepAlive() {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
+		case <-as.ctx.Done():
+			return
 		case <-ticker.C:
 			as.mu.Lock()
 			if as.isClosed {
@@ -84,23 +134,12 @@ func (as *ARWStream) keepAlive() {
 			}
 			conn := as.Conn
 			as.mu.Unlock()
-			as.writemu.Lock()
-			err := conn.WriteMessage(websocket.PingMessage, nil)
-			as.writemu.Unlock()
-			if err != nil {
-				as.mu.Lock()
-				if !as.isClosed && as.Conn == conn {
-					as.mu.Unlock()
-					go as.reconnect(as.dialer)
-					as.mu.Lock()
-				}
-				for !as.isClosed && as.Conn == conn {
-					as.reconnected.Wait()
-				}
-				as.mu.Unlock()
+
+			// WriteControl is safe to call concurrently with the data writer,
+			// so it does not need to contend on writemu.
+			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+				as.failConn(conn)
 			}
-		case <-as.ctx.Done():
-			return
 		}
 	}
 }
@@ -125,9 +164,10 @@ func (as *ARWStream) reconnect(dialer Dialer) {
 	}()
 
 	if dialer == nil {
-		// For server side, if dialer is nil, wait for 16s for client to reconnect, otherwise close the session.
+		// Server side (dialer == nil): keep the session alive for serverReconnectWait
+		// so the client can resume it; close the session only if it never returns.
 		log.Printf("[arws] Session closed, waiting for reconnection...")
-		t := time.AfterFunc(16*time.Second, func() { as.Close() })
+		t := time.AfterFunc(serverReconnectWait, func() { as.Close() })
 		defer t.Stop()
 
 		as.mu.Lock()
@@ -137,8 +177,12 @@ func (as *ARWStream) reconnect(dialer Dialer) {
 		as.mu.Unlock()
 		return
 	}
-	for range 5 {
-		log.Printf("[arws] Attempting to reconnect...")
+	const maxAttempts = 10
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if as.ctx.Err() != nil {
+			return
+		}
+		log.Printf("[arws] Attempting to reconnect (%d/%d)...", attempt, maxAttempts)
 		newConn, err = dialer()
 		if err != nil {
 			log.Printf("[arws] Failed to reconnect to server: %v", err)
@@ -151,7 +195,7 @@ func (as *ARWStream) reconnect(dialer Dialer) {
 		break
 	}
 	if !success {
-		log.Printf("[arws] Reconnection attempts failed 5 times, closing session.")
+		log.Printf("[arws] Reconnection attempts failed %d times, closing session.", maxAttempts)
 		as.Close()
 	}
 }
@@ -162,6 +206,8 @@ func (as *ARWStream) UpdateWsConn(newConn *websocket.Conn) {
 		_ = as.Conn.Close()
 	}
 	as.Conn = newConn
+	// Install liveness handlers before waking the read loop onto the new conn.
+	as.setupConn(newConn)
 	as.reconnected.Broadcast()
 	as.mu.Unlock()
 
@@ -179,18 +225,11 @@ func (as *ARWStream) wsReadLoop() {
 		as.mu.Unlock()
 		_, message, err := conn.ReadMessage()
 		if err != nil {
-			as.mu.Lock()
-			if !as.isClosed && as.Conn == conn {
-				as.mu.Unlock()
-				go as.reconnect(as.dialer)
-				as.mu.Lock()
-			}
-			for !as.isClosed && as.Conn == conn {
-				as.reconnected.Wait()
-			}
-			as.mu.Unlock()
+			as.failConn(conn)
 			continue
 		}
+		// A successful read also proves liveness; push the deadline forward.
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 		// Validate frame
 		if len(message) < FrameHeaderSize {
 			log.Printf("[arws] Received invalid frame (too short), ignoring.")
@@ -346,16 +385,7 @@ func (as *ARWStream) Write(p []byte) (n int, err error) {
 		}
 
 		// Write failed: wait for reconnect, then retry
-		as.mu.Lock()
-		if !as.isClosed && as.Conn == conn {
-			as.mu.Unlock()
-			go as.reconnect(as.dialer)
-			as.mu.Lock()
-		}
-		for !as.isClosed && as.Conn == conn {
-			as.reconnected.Wait()
-		}
-		as.mu.Unlock()
+		as.failConn(conn)
 	}
 }
 
